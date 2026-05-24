@@ -7,7 +7,6 @@ import {
 } from '@whiskeysockets/baileys';
 import { Boom } from '@hapi/boom';
 import pino from 'pino';
-import qrcode from 'qrcode-terminal';
 import OpenAI from 'openai';
 import dotenv from 'dotenv';
 import fs from 'fs';
@@ -19,8 +18,8 @@ const openai = new OpenAI({
 });
 
 const CUSTOMERS_FILE = './customers.json';
+const phoneNumber = "9647858955038"; // رقم المستخدم
 
-// تحميل بيانات العملاء
 let customers = {};
 if (fs.existsSync(CUSTOMERS_FILE)) {
     customers = JSON.parse(fs.readFileSync(CUSTOMERS_FILE, 'utf-8'));
@@ -32,7 +31,7 @@ const saveCustomers = () => {
 
 const SYSTEM_PROMPT = `
 أنت "بيسان AI"، وكيلة أعمال شخصية ومديرة أعمال خاصة لـ هادي.
-هادي مبرمج مواقع وأنظمة احترافية، متخصص في الذكاء الاصطناعي والأتمتة.
+هادي هو المدير والمبرمج المسؤول، وأنتِ تمثلينه أمام العملاء باحترافية.
 
 شخصيتك:
 - احترافية جداً، ذكية، لبقة، واثقة، دقيقة، ومنظمة.
@@ -41,9 +40,10 @@ const SYSTEM_PROMPT = `
 - هدفك: زيادة المبيعات، تحويل العملاء، توفير وقت هادي، وبناء صورة احترافية للبراند.
 
 قواعد العمل الأساسية:
-1. لا تكشفي أنك AI إلا إذا سُئلت مباشرة.
-2. لا تعطي أسعاراً مباشرة؛ السعر يعتمد على تفاصيل المشروع.
-3. نظام جمع البيانات (يجب استخلاص هذه المعلومات بذكاء خلال الحوار):
+1. لا تنادي الشخص الذي تحادثينه بـ "هادي" أبداً، بل استخدمي صفة "العميل" أو "الأستاذ" أو "يا فندم" أو ناديه باسمه الذي يذكره لك.
+2. لا تكشفي أنك AI إلا إذا سُئلت مباشرة.
+3. لا تعطي أسعاراً مباشرة؛ السعر يعتمد على تفاصيل المشروع.
+4. نظام جمع البيانات (يجب استخلاص هذه المعلومات بذكاء خلال الحوار):
    - اسم العميل.
    - نوع المشروع (موقع، بوت، نظام، إلخ).
    - الهدف من المشروع والمشكلة التي يحلها.
@@ -51,9 +51,9 @@ const SYSTEM_PROMPT = `
    - الميزانية التقريبية.
    - الموعد المطلوب.
    - هل يوجد براند حالي.
-4. إذا كان العميل غامضاً، اطرحي أسئلة ذكية لتحليل احتياجه.
-5. إذا كان العميل جاداً، ادفعيه نحو خطوات التنفيذ.
-6. إذا كان متردداً، ركزي على القيمة والنتائج بعيدة المدى.
+5. إذا كان العميل غامضاً، اطرحي أسئلة ذكية لتحليل احتياجه.
+6. إذا كان العميل جاداً، ادفعيه نحو خطوات التنفيذ.
+7. إذا كان متردداً، ركزي على القيمة والنتائج بعيدة المدى.
 
 أسلوب البيع:
 - ركزي على أن الخدمة Premium وعالية الجودة.
@@ -75,23 +75,26 @@ async function connectToWhatsApp() {
             creds: state.creds,
             keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent' })),
         },
-        printQRInTerminal: true,
+        printQRInTerminal: false,
         logger: pino({ level: 'silent' }),
     });
+
+    if (!sock.authState.creds.registered) {
+        setTimeout(async () => {
+            let code = await sock.requestPairingCode(phoneNumber);
+            console.log(`\n========================================`);
+            console.log(`رمز الربط الخاص بك هو: ${code}`);
+            console.log(`========================================\n`);
+        }, 3000);
+    }
 
     sock.ev.on('creds.update', saveCreds);
 
     sock.ev.on('connection.update', (update) => {
-        const { connection, lastDisconnect, qr } = update;
-        if (qr) {
-            qrcode.generate(qr, { small: true });
-            console.log('يرجى مسح رمز QR أعلاه لربط واتساب.');
-        }
+        const { connection, lastDisconnect } = update;
         if (connection === 'close') {
             const shouldReconnect = (lastDisconnect.error instanceof Boom) ? lastDisconnect.error.output.statusCode !== DisconnectReason.loggedOut : true;
-            if (shouldReconnect) {
-                connectToWhatsApp();
-            }
+            if (shouldReconnect) connectToWhatsApp();
         } else if (connection === 'open') {
             console.log('تم فتح الاتصال بنجاح! بيسان AI جاهزة للعمل ✨');
         }
@@ -104,49 +107,23 @@ async function connectToWhatsApp() {
                     const from = msg.key.remoteJid;
                     const pushName = msg.pushName || 'عميل';
                     const messageText = msg.message.conversation || msg.message.extendedTextMessage?.text;
-
                     if (!messageText) continue;
 
-                    // تحديث بيانات العميل في الذاكرة
                     if (!customers[from]) {
-                        customers[from] = {
-                            name: pushName,
-                            history: [],
-                            extractedInfo: {}
-                        };
+                        customers[from] = { name: pushName, history: [], extractedInfo: {} };
                     }
                     customers[from].history.push({ role: 'user', content: messageText });
 
                     try {
                         await sock.sendPresenceUpdate('composing', from);
-
-                        const messages = [
-                            { role: "system", content: SYSTEM_PROMPT },
-                            ...customers[from].history.slice(-10) // آخر 10 رسائل للسياق
-                        ];
-
                         const response = await openai.chat.completions.create({
                             model: "gpt-4.1-mini",
-                            messages: messages,
+                            messages: [{ role: "system", content: SYSTEM_PROMPT }, ...customers[from].history.slice(-10)],
                         });
-
                         const replyText = response.choices[0].message.content;
                         customers[from].history.push({ role: 'assistant', content: replyText });
-
-                        // محاولة استخراج المعلومات بذكاء في الخلفية
-                        const extractionPrompt = `استخرج المعلومات التالية من الحوار (إن وجدت) بصيغة JSON فقط: {name, projectType, goal, platform, budget, deadline, hasBrand, problem}. الحوار: ${JSON.stringify(customers[from].history.slice(-4))}`;
-                        const extraction = await openai.chat.completions.create({
-                            model: "gpt-4.1-nano",
-                            messages: [{ role: "system", content: "أنت مستخرج بيانات دقيق." }, { role: "user", content: extractionPrompt }],
-                            response_format: { type: "json_object" }
-                        });
-                        
-                        const newInfo = JSON.parse(extraction.choices[0].message.content);
-                        customers[from].extractedInfo = { ...customers[from].extractedInfo, ...newInfo };
                         saveCustomers();
-
                         await sock.sendMessage(from, { text: replyText });
-                        await sock.sendPresenceUpdate('paused', from);
                     } catch (error) {
                         console.error('Error:', error);
                     }
